@@ -1,74 +1,243 @@
-# Ulak
+<p align="center">
+  <img src="docs/assets/ulak.png" width="128" height="128" alt="Ulak messenger swallow">
+</p>
 
-Ulak is a Swift HTTP client built on URLSession. Its name comes from the Turkish word for a messenger.
+<h1 align="center">Ulak</h1>
 
-[Browse the DocC guides and API reference](https://muratyilmaz.github.io/Ulak/documentation/) · [Download the latest release](https://github.com/muratyilmaz/Ulak/releases/latest)
+<p align="center">
+  A Swift HTTP client for iOS and macOS, built on URLSession and Swift concurrency.
+</p>
 
-Add this repository in Xcode under **File → Add Package Dependencies**. Use Swift 6.4 with iOS 16.4+ or macOS 13+. Link `UlakCore` in feature targets and both `Ulak` and `UlakCore` in the app. `UlakLogging` provides an optional `NetworkLogger` observer. `UlakTesting` provides `MockClient` and `MockConnectivity` for tests and previews. Logging and caching are off by default.
+<p align="center">
+  <a href="https://github.com/muratyilmaz/Ulak/actions/workflows/ulak.yml"><img alt="CI" src="https://github.com/muratyilmaz/Ulak/actions/workflows/ulak.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/muratyilmaz/Ulak/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/muratyilmaz/Ulak?label=release"></a>
+  <img alt="Swift 6.4" src="https://img.shields.io/badge/Swift-6.4-F05138?logo=swift&logoColor=white">
+  <img alt="iOS 16.4+ and macOS 13+" src="https://img.shields.io/badge/platforms-iOS%2016.4%2B%20%7C%20macOS%2013%2B-475569">
+</p>
 
-## A feature request
+<p align="center">
+  <a href="#installation">Installation</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="https://muratyilmaz.github.io/Ulak/documentation/">DocC</a> ·
+  <a href="https://github.com/muratyilmaz/Ulak/releases/latest">Releases</a>
+</p>
 
-A repository takes an `any HTTPClient`. The endpoint declares the response type and can override service and client defaults. This example requests `/modern/orders?page=1` and expects a JSON array.
+*Ulak* means *messenger* in Turkish. Describe a request with `Endpoint<Response>` and send it through one shared client. Features get a decoded value or a typed `UlakError`. The app owns the session, credential storage and server trust settings.
+
+- **Requests** — Combine headers and query parameters, encode JSON and decode a different response format for each service.
+- **Sessions** — Share one token refresh across concurrent requests and control which requests can be replayed.
+- **Connectivity** — Observe network changes, handle offline errors and cancel work with Swift tasks.
+- **Transfers** — Upload multipart data and download validated files with progress updates.
+
+## Installation
+
+Use a Swift 6.4 toolchain. Set the deployment target to iOS 16.4 or later, or macOS 13 or later. Ulak has no external package dependencies.
+
+### Xcode
+
+1. Open your project and choose **File → Add Package Dependencies**.
+2. Paste the repository URL into the search field.
+
+   ```text
+   https://github.com/muratyilmaz/Ulak.git
+   ```
+
+3. Select **Up to Next Major Version** starting at **1.0.0** and click **Add Package**.
+4. For a single app target, select **Ulak** and **UlakCore**. Add the optional products only where you use them.
+
+### Swift Package Manager
+
+In `Package.swift`, add the dependency to the package and link products to the targets that import them. This example assumes an `AppNetworking` target with sources under `Sources/AppNetworking`.
 
 ```swift
-import UlakCore
+// swift-tools-version: 6.4
+import PackageDescription
 
-struct Order: Decodable, Sendable { let id: Int }
-
-struct OrdersRepository {
-    let client: any HTTPClient
-
-    func orders() async throws(UlakError) -> [Order] {
-        let service = Service(path: "modern", defaults: .init(auth: .required))
-        return try await client.send(
-            Endpoint<[Order]>.get("/orders").service(service).query("page", 1)
-        )
-    }
-}
+let package = Package(
+    name: "AppNetworking",
+    platforms: [.iOS("16.4"), .macOS(.v13)],
+    products: [.library(name: "AppNetworking", targets: ["AppNetworking"])],
+    dependencies: [
+        .package(url: "https://github.com/muratyilmaz/Ulak.git", from: "1.0.0")
+    ],
+    targets: [
+        .target(name: "AppNetworking", dependencies: [
+            .product(name: "Ulak", package: "Ulak"),
+            .product(name: "UlakCore", package: "Ulak")
+        ])
+    ]
+)
 ```
 
-Each authenticated service must explicitly allow credentials on the service or endpoint. Redirects must stay on HTTPS within the original host, effective port and service path. See the [two-feature test](Tests/UlakTests/FeatureIntegrationTests.swift) for a legacy envelope, a plain array, shared refresh and an independent preview.
+### Which products do I need?
 
-## One app registration
+| Product | Link in | What you use |
+| --- | --- | --- |
+| [UlakCore](https://muratyilmaz.github.io/Ulak/documentation/ulakcore/) | App and features | `HTTPClient`, `Endpoint`, `Service`, `UlakError` and policies |
+| [Ulak](https://muratyilmaz.github.io/Ulak/documentation/ulak/) | App or networking target | The URLSession client, refresh coordination, certificate pinning and cache |
+| [UlakLogging](https://muratyilmaz.github.io/Ulak/documentation/ulaklogging/) | App, optional | `NetworkLogger` for per-attempt diagnostics |
+| [UlakTesting](https://muratyilmaz.github.io/Ulak/documentation/ulaktesting/) | Tests and previews, optional | `MockClient` and `MockConnectivity` |
 
-If the app uses FactoryKit, add FactoryKit to the app separately. At startup, supply the app's `TokenStorage`, validate the configuration once and register the resulting client before resolving features.
+## Quick start
+
+Replace the example host with your HTTPS API. The following code expects `GET /v2/orders` to return a JSON array such as `[{"id": 42}]`. Create `OrderAPI` once at app startup and call `try await api.orders()` from an async context.
 
 ```swift
-import FactoryKit
 import Foundation
 import Ulak
 import UlakCore
 
-extension Container {
-    var httpClient: Factory<any HTTPClient> {
-        self { preconditionFailure("Call configureHTTP before resolving features") }
+struct Order: Decodable, Sendable {
+    let id: Int
+}
+
+struct OrderAPI {
+    let client: any HTTPClient
+
+    init(client: any HTTPClient) {
+        self.client = client
+    }
+
+    func orders(page: Int = 1) async throws(UlakError) -> [Order] {
+        let request = Endpoint<[Order]>.get("/v2/orders")
+            .query(["page": page, "limit": 20])
+            .headers(["Accept": "application/json", "Accept-Language": "en"])
+            .auth(.none)
+
+        return try await client.send(request)
     }
 }
 
-func configureHTTP(storage: any TokenStorage, pins: [CertificatePins] = []) throws(UlakError) -> Ulak {
-    let auth = Authentication(storage: storage, refreshEndpoint: { token in
-        .post("/refresh").body(.json(["refresh": token]))
-    })
-    let client = try Ulak(
-        baseURL: URL(string: "https://api.example.com")!,
-        pins: pins, authentication: auth
-    )
-    Container.shared.httpClient.register { client }
-    return client
+func makeOrderAPI() throws(UlakError) -> OrderAPI {
+    let client = try Ulak(baseURL: URL(string: "https://api.example.com")!)
+    return OrderAPI(client: client)
 }
 ```
 
-Inject `OrdersRepository(client: Container.shared.httpClient())`. Keep the concrete client in the app for session management. A client manages one user at a time. The app owns token persistence and logout decisions. Await `client.endSession()` before installing another user's credentials. Concurrent eligible 401s share one refresh. The example refresh response must decode as `Tokens` with `access` and `refresh` strings.
+In a modular app, move `Order` and `OrderAPI` into a feature that imports only `UlakCore`. Keep `makeOrderAPI()` in the app. The same feature can then use a mock in tests.
 
-## Offline and cancellation
+## Usage
 
-The default is `.failFast`. Treat connectivity updates as UI hints and handle the actual request error. An endpoint can opt into `.connectivity(.waitForConnection)`. Cancel the enclosing task to stop waiting.
+[Protected requests](#protected-requests) · [Refresh and retry](#refresh-and-retry) · [FactoryKit](#factorykit) · [Response rules](#response-rules) · [Offline UI](#offline-ui-and-cancellation) · [Transfers](#foreground-transfers) · [Testing](#testing)
+
+### Protected requests
+
+Define shared rules on a `Service`. Endpoint options override service defaults, which override client defaults. Use a dictionary for multiple headers or query parameters, an `Encodable` model for structured queries, or `[URLQueryItem]` for repeated keys.
+
+```swift
+extension OrderAPI {
+    static let account = Service(path: "v2", defaults: .init(auth: .required))
+
+    func create(productID: Int, quantity: Int) async throws(UlakError) -> Order {
+        let request = Endpoint<Order>.post("/orders")
+            .service(Self.account)
+            .body(.json(["productId": productID, "quantity": quantity]))
+
+        return try await client.send(request)
+    }
+}
+```
+
+The POST expects a single order. Use `Endpoint<EmptyResponse>` when the server returns HTTP 204. A protected service needs an authenticated client. Set `.auth(.none)` on individual public routes to omit the managed bearer token.
+
+### Refresh and retry
+
+Supply your app’s `TokenStorage` and save the signed-in user’s credentials before calling a protected endpoint. Here the refresh route returns `access` and `refresh` strings.
+
+```swift
+func makeAuthenticatedClient(
+    storage: any TokenStorage,
+    pins: [CertificatePins] = []
+) throws(UlakError) -> Ulak {
+    let auth = Authentication(storage: storage, refreshEndpoint: { token in
+        .post("/session/refresh").body(.json(["refresh": token]))
+    })
+    return try Ulak(
+        baseURL: URL(string: "https://api.example.com")!,
+        pins: pins,
+        authentication: auth
+    )
+}
+```
+
+Concurrent eligible 401 responses share a refresh. Each eligible request can replay once after renewal. Await `client.endSession()` before installing another user's credentials.
+
+By default, GET, HEAD and OPTIONS can retry up to twice for transient failures. Use `.retry(.never)` to disable those retries or set an explicit delay.
+
+```swift
+func orderDetails(id: Int) -> Endpoint<Order> {
+    .get("/orders/\(id)")
+        .service(OrderAPI.account)
+        .retry(.fixed(maxRetries: 2, delay: .seconds(1)))
+}
+```
+
+Writes can cause duplicate orders. Only opt into replay when the server supports deduplication. See [session management](https://muratyilmaz.github.io/Ulak/documentation/ulak/managingsessions/) for idempotency keys, expiration and refresh strategies.
+
+### FactoryKit
+
+If your app already uses FactoryKit, register the existing client before resolving features. Keep the concrete `Ulak` in the app for logout and cache management. The factory returns that same instance on every lookup.
+
+```swift
+import FactoryKit
+
+extension Container {
+    var httpClient: Factory<any HTTPClient> {
+        self { preconditionFailure("Register the HTTP client at startup") }
+    }
+}
+
+func registerHTTP(_ client: Ulak) {
+    Container.shared.httpClient.register { client }
+}
+
+func resolveOrders() -> OrderAPI {
+    OrderAPI(client: Container.shared.httpClient())
+}
+```
+
+### Response rules
+
+A server can reject an operation with HTTP 200. For example, a legacy service may return `{"ok":false,"code":"order_closed"}`. Validate the envelope before decoding a successful response, and map non-2xx bodies separately.
+
+```swift
+struct ServiceProblem: Decodable, Error {
+    let code: String
+}
+
+struct OrderEnvelope: Decodable, Sendable {
+    let ok: Bool
+    let code: String?
+    let data: [Order]?
+}
+
+func legacyOrders() -> Endpoint<OrderEnvelope> {
+    let rules = ResponseRules(
+        validate: { response in
+            let result = try JSONDecoder().decode(OrderEnvelope.self, from: response.data)
+            guard result.ok else { throw ServiceProblem(code: result.code ?? "unknown") }
+        },
+        mapError: { response in
+            try? JSONDecoder().decode(ServiceProblem.self, from: response.data)
+        }
+    )
+    let service = Service(path: "v1", defaults: .init(responseRules: rules, auth: .required))
+    return .get("/orders").service(service)
+}
+```
+
+A rejected 2xx response produces `.business`. A non-2xx response produces `.http`. In either case, use `error.detail(as: ServiceProblem.self)?.code` to read the mapped code. For a common return type across services, see [extracting payloads and retaining pagination](https://muratyilmaz.github.io/Ulak/documentation/ulakcore/handlingserviceresponses/).
+
+### Offline UI and cancellation
+
+Handle the request error in your view model. Observe connectivity separately to drive a banner while the screen is visible. A network path can be available even when the server is unreachable.
 
 ```swift
 @MainActor
-func load(_ repository: OrdersRepository, show: ([Order]) -> Void, message: (String) -> Void) async {
-    do {
-        show(try await repository.orders())
+func load(_ api: OrderAPI, show: ([Order]) -> Void, message: (String) -> Void) async {
+    do throws(UlakError) {
+        show(try await api.orders())
     } catch {
         if error.isCancelled { return }
         if error.isOffline { message("Offline. Try again when connected.") }
@@ -85,11 +254,11 @@ func watch(_ client: any HTTPClient, offline: (Bool) -> Void) async {
 }
 ```
 
-Each subscriber gets a separate stream. Cancel the screen's watch task when the screen disappears.
+Each subscriber gets a separate stream. In SwiftUI, call `watch` from a `.task` modifier so the system cancels observation when the screen disappears. Requests default to `.failFast`. Use `.connectivity(.waitForConnection)` to wait for a path and cancel the calling task to stop waiting.
 
-## Certificate rotation and public caching
+### Certificate rotation and public caching
 
-System TLS trust is always required. To also match the exact host's leaf certificate, bundle the current and next DER certificates and pass the result below as `pins` to `configureHTTP`. Ship both before rotating the server certificate. Older installs without the next pin will fail after rotation. Missing or malformed files fail configuration.
+System TLS trust is always required. To also match the exact host's leaf certificate, bundle the current and next DER certificates and pass the result below as `pins` to `makeAuthenticatedClient`. Ship both before rotating the server certificate. Older installs without the next pin will fail after rotation. Missing or malformed files fail configuration.
 
 ```swift
 func apiPins() throws(UlakError) -> [CertificatePins] {
@@ -107,7 +276,7 @@ func countries(_ client: any HTTPClient) async throws(UlakError) -> [String] {
 }
 ```
 
-## Foreground transfers
+### Foreground transfers
 
 ```swift
 func submit(
@@ -134,9 +303,34 @@ Keep upload sources readable until the call returns. Ulak stages multipart data 
 
 Progress restarts per attempt. `fractionCompleted` is optional when the total is unknown. Mark completion only after a successful return. Cancel the enclosing task to stop a transfer. Background completion, pause and resume are outside V1.
 
+### Testing
+
+Link `UlakTesting` and `UlakCore` to your test target and import the feature that defines `OrderAPI`. This Swift Testing example runs without a network connection.
+
+```swift
+import Testing
+import UlakTesting
+
+@Test func loadsFirstPage() async throws {
+    let mock = MockClient()
+    let request = Endpoint<[Order]>.get("/v2/orders")
+        .query(["page": 1, "limit": 20])
+    await mock.stub(request, result: .success([Order(id: 42)]))
+
+    let orders = try await OrderAPI(client: mock).orders()
+    #expect(orders.map(\.id) == [42])
+}
+```
+
+Stubs match the service path, HTTP method, endpoint path, ordered query and response type. Each match consumes one stub. See [stubbing a failure and recovery](https://muratyilmaz.github.io/Ulak/documentation/ulaktesting/stubbingrequests/) for a connectivity example.
+
+## Documentation and development
+
+Browse [all four modules](https://muratyilmaz.github.io/Ulak/documentation/) or download [the 1.0.0 DocC archive](https://github.com/muratyilmaz/Ulak/releases/download/1.0.0/Ulak.doccarchive.zip) and open it in Xcode. See [logging attempts](https://muratyilmaz.github.io/Ulak/documentation/ulaklogging/observingattempts/) to enable diagnostics without logging request bodies.
+
 Run `swift test` from the package root. Sandboxed hosts may skip loopback and system trust tests. Run `Scripts/test-ios.sh` with an iPhone simulator installed for the full suite.
 
-## Xcode documentation
+### Build documentation locally
 
 With Xcode selected and Swift 6.4 available, run these commands from the package root.
 
@@ -149,7 +343,7 @@ The script builds the package, type-checks the Swift examples in each DocC guide
 
 Start with [sharing a client](Sources/Ulak/Ulak.docc/SharingAClient.md), [handling service responses](Sources/UlakCore/UlakCore.docc/HandlingServiceResponses.md), [observing attempts](Sources/UlakLogging/UlakLogging.docc/ObservingAttempts.md), or [stubbing requests](Sources/UlakTesting/UlakTesting.docc/StubbingRequests.md).
 
-## Publishing
+### Publishing
 
 [GitHub Actions](https://github.com/muratyilmaz/Ulak/actions/workflows/ulak.yml) tests pull requests and changes to `main`. After a successful run on `main`, it deploys the generated DocC site to public GitHub Pages. Keep private examples and credentials out of documentation.
 
